@@ -4,12 +4,19 @@ import { getClassWiseCollectionReport, getMonthlyCollectionTrend } from "../fire
 import { PaymentMethodChart, ClassWiseChart, MonthlyCollectionChart } from "./DashboardCharts";
 import "../styles/feeManagement.css";
 
-export default function FeeDashboard({ session }) {
+function getCurrentMonthKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+export default function FeeDashboard({ session, month }) {
   const [stats, setStats] = useState(null);
   const [classWise, setClassWise] = useState([]);
   const [monthlyTrend, setMonthlyTrend] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
+
+  const activeMonth = month || getCurrentMonthKey();
 
   useEffect(() => {
     if (!session) {
@@ -24,8 +31,8 @@ export default function FeeDashboard({ session }) {
 
     (async () => {
       const [statsRes, cwRes, mtRes] = await Promise.allSettled([
-        getDashboardStats(session),
-        getClassWiseCollectionReport({ session }),
+        getDashboardStats(session, activeMonth),
+        getClassWiseCollectionReport({ session, month: activeMonth }),
         getMonthlyCollectionTrend({ session }),
       ]);
 
@@ -49,7 +56,7 @@ export default function FeeDashboard({ session }) {
     })();
 
     return () => { active = false; };
-  }, [session]);
+  }, [session, activeMonth]);
 
   if (loading) return <div className="fm-card fm-empty-state">Loading dashboard…</div>;
   if (!stats) return <div className="fm-card fm-empty-state">No data for this session yet.</div>;
