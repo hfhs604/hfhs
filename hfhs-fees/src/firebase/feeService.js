@@ -96,10 +96,6 @@ export async function getStudentFeeProfile(studentId) {
   return { id: snap.id, ...snap.data() };
 }
 
-/**
- * searchStudents — Safely optimized: No massive fallback scan.
- * Returns exact same Array shape.
- */
 export async function searchStudents(term) {
   const raw = (term || "").trim();
   if (!raw) return [];
@@ -194,9 +190,6 @@ export async function getMonthlyBill(session, month, studentId) {
   return snap.exists() ? { id: snap.id, ...snap.data() } : null;
 }
 
-/**
- * listBillsForMonth — Returns exact Array shape. Defaults to 500 max to match UI expectations.
- */
 export async function listBillsForMonth(session, month, { pageSize = 500, lastDoc = null } = {}) {
   try {
     let q = query(
@@ -210,7 +203,6 @@ export async function listBillsForMonth(session, month, { pageSize = 500, lastDo
     const snap = await getDocs(q);
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
   } catch (err) { 
-    // Fallback if index missing
     const snap = await getDocs(query(collection(db, COL.monthlyBills), where("session", "==", session), where("month", "==", month)));
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
   }
@@ -392,6 +384,7 @@ export async function addLineItem({ studentId, session, month, amount, field, co
   await writeAuditLog({ action: `ADD_${componentType.toUpperCase()}`, studentId, newValue: { amount: result.amt, receiptNumber }, transactionRef: result.txnRef.id });
   return { receiptId: result.receiptRef.id, receipt: receiptData, duplicateBlocked: false };
 }
+
 export async function addTransportFee(a) { return addLineItem({ ...a, amount: Number(a.amount), field: "transportBilled", componentType: "transport", feeType: "Transport", remarks: "Transport fee" }); }
 export async function addBooksFee(a) { return addLineItem({ ...a, field: "booksBilled", componentType: "books", feeType: "Books", remarks: "Books fee" }); }
 export async function addPreviousYearBalance(a) { return addLineItem({ ...a, field: "previousYearBilled", componentType: "previousYear", feeType: "Previous Year Balance", remarks: "Previous year dues" }); }
@@ -496,9 +489,6 @@ export async function refundAdvance({ studentId, amount, session, month, reason 
   return { success: true };
 }
 
-/**
- * getDueList — Returns exact Array shape. Default limit 500.
- */
 export async function getDueList({ session, month, pageSize = 500 } = {}) {
   try {
     const clauses = [where("carriedForward", ">", 0)];
@@ -525,21 +515,21 @@ export async function getDashboardStats(session, month) {
   const targetMonth = month || monthKey();
   const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
 
-  // 1. Summary doc (1 read)
+  // 1. Summary doc
   let summary = {};
   try {
     const sSnap = await getDoc(doc(db, COL.dashboardStats, `session_${session}`));
     if (sSnap.exists()) summary = sSnap.data();
   } catch (err) { console.warn("Stats summary read failed:", err.message); }
 
-  // 2. Student count (1 read from aggregate, cheap)
+  // 2. Student count
   let studentCount = 0;
   try {
     const c = await getCountFromServer(query(collection(db, COL.students), where("session", "==", session)));
     studentCount = c.data().count;
   } catch (err) { console.warn("Student count failed:", err.message); }
 
-  // 3. Today's transactions only (limited read)
+  // 3. Today's transactions
   let todayCollection = 0, todayCash = 0, todayBank = 0, todayEntered = 0;
   let paymentMethodBreakdown = {};
   try {
@@ -563,23 +553,26 @@ export async function getDashboardStats(session, month) {
     });
   } catch (err) { console.warn("Today's txns failed:", err.message); }
 
-  // 4. Outstanding due — wrapped in try/catch so a missing index doesn't break the whole dashboard
+  // 4. Outstanding due — FIXED: filter by targetMonth so each student is counted once
   let totalOutstandingDue = 0;
   let studentsWithDue = 0;
   try {
-    const dueAgg = await getAggregateFromServer(
-      query(collection(db, COL.monthlyBills), where("session", "==", session), where("carriedForward", ">", 0)),
-      { total: sum("carriedForward") }
+    const dueQuery = query(
+      collection(db, COL.monthlyBills),
+      where("session", "==", session),
+      where("month", "==", targetMonth),
+      where("carriedForward", ">", 0)
     );
+
+    const [dueAgg, dueCount] = await Promise.all([
+      getAggregateFromServer(dueQuery, { total: sum("carriedForward") }),
+      getCountFromServer(dueQuery),
+    ]);
+
     totalOutstandingDue = dueAgg.data().total || 0;
-    
-    const dueCount = await getCountFromServer(
-      query(collection(db, COL.monthlyBills), where("session", "==", session), where("carriedForward", ">", 0))
-    );
     studentsWithDue = dueCount.data().count;
   } catch (err) {
     console.warn("Outstanding due aggregation failed (Index missing?):", err.message);
-    // Fallback: we leave it as 0 so the rest of the dashboard still loads
   }
 
   const monthlyMap = summary.monthly || {};
@@ -600,6 +593,7 @@ export async function getDashboardStats(session, month) {
     month: targetMonth,
   };
 }
+
 export async function setFeeStructure({ session, className, categories, lateFeeRule }) {
   await setDoc(doc(db, COL.feeStructures, `${session}_${className}`), { session, className, categories, lateFeeRule, updatedAt: serverTimestamp() }, { merge: true });
   await writeAuditLog({ action: "FEE_STRUCTURE_UPDATED", newValue: { session, className, categories } });
@@ -610,10 +604,6 @@ export async function getFeeStructure(session, className) {
   return snap.exists() ? snap.data() : null;
 }
 
-/**
- * getPaymentHistory — Returns exact Array shape (UI expects this).
- * Internally capped at 200 recent transactions to save reads.
- */
 export async function getPaymentHistory(studentId, { pageSize = 200 } = {}) {
   try {
     let q = query(
@@ -683,10 +673,10 @@ export async function getPaymentHistory(studentId, { pageSize = 200 } = {}) {
       }
     });
 
-    return ledger.reverse(); // Returns Array exactly as before
+    return ledger.reverse();
   } catch (err) {
     console.error("Error fetching history:", err);
-    return []; // Returns Array exactly as before
+    return [];
   }
 }
 
@@ -935,10 +925,6 @@ export async function fixBrokenBills(session) {
   }
 }
 
-// ============================================================================
-// MIGRATION: run once from browser console to build dashboardStats summary.
-// Usage: await window.__migrateStats("2025-2026");
-// ============================================================================
 async function migrateDashboardStats(session) {
   const txnSnap = await getDocs(query(collection(db, COL.transactions), where("session", "==", session), where("voided", "==", false)));
   let totalCollection = 0, totalDiscount = 0, totalRefunds = 0;
