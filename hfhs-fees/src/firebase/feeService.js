@@ -553,26 +553,15 @@ export async function getDashboardStats(session, month) {
     });
   } catch (err) { console.warn("Today's txns failed:", err.message); }
 
-  // 4. Outstanding due — FIXED: filter by targetMonth so each student is counted once
+  // 4. Outstanding due — FIXED: uses getDueList fallback (works even if composite index is missing)
   let totalOutstandingDue = 0;
   let studentsWithDue = 0;
   try {
-    const dueQuery = query(
-      collection(db, COL.monthlyBills),
-      where("session", "==", session),
-      where("month", "==", targetMonth),
-      where("carriedForward", ">", 0)
-    );
-
-    const [dueAgg, dueCount] = await Promise.all([
-      getAggregateFromServer(dueQuery, { total: sum("carriedForward") }),
-      getCountFromServer(dueQuery),
-    ]);
-
-    totalOutstandingDue = dueAgg.data().total || 0;
-    studentsWithDue = dueCount.data().count;
+    const dueBills = await getDueList({ session, month: targetMonth, pageSize: 1000 });
+    studentsWithDue = dueBills.length;
+    totalOutstandingDue = dueBills.reduce((sumVal, b) => sumVal + Number(b.carriedForward || 0), 0);
   } catch (err) {
-    console.warn("Outstanding due aggregation failed (Index missing?):", err.message);
+    console.warn("Outstanding due failed:", err.message);
   }
 
   const monthlyMap = summary.monthly || {};
