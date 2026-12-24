@@ -10,10 +10,6 @@ const COL = {
   monthlyBills: "monthlyBills",
 };
 
-/**
- * getAllStudentsWithBills — Returns exact Array shape.
- * Internally limits to 500 students to prevent massive reads.
- */
 export async function getAllStudentsWithBills({ session, className, month, pageSize = 500 } = {}) {
   const targetMonth = month || new Date().toISOString().slice(0, 7);
   let students = [], bills = [], txns = [];
@@ -24,8 +20,7 @@ export async function getAllStudentsWithBills({ session, className, month, pageS
     if (className) sClauses.push(where("className", "==", className));
     const sSnap = await getDocs(query(collection(db, COL.students), ...sClauses, orderBy("name"), fsLimit(pageSize)));
     students = sSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  } catch (err) { 
-    // Fallback if no index
+  } catch (err) {
     const sClauses = [];
     if (session) sClauses.push(where("session", "==", session));
     if (className) sClauses.push(where("className", "==", className));
@@ -87,10 +82,6 @@ export async function getAllStudents(opts = {}) {
   return getAllStudentsWithBills(opts);
 }
 
-/**
- * getTransactionHistoryReport — Returns exact Array shape.
- * Internally limits to 500 recent transactions by default.
- */
 export async function getTransactionHistoryReport({ session, fromDate, toDate, className, pageSize = 500 } = {}) {
   try {
     let clauses = [where("session", "==", session), where("voided", "==", false)];
@@ -103,10 +94,10 @@ export async function getTransactionHistoryReport({ session, fromDate, toDate, c
     let rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     if (className) rows = rows.filter(r => String(r.className || "").toUpperCase() === String(className).toUpperCase());
 
-    return rows; // Returns Array exactly as before
+    return rows;
   } catch (err) {
     console.error(err);
-    return []; // Returns Array exactly as before
+    return [];
   }
 }
 
@@ -118,8 +109,7 @@ export async function getMonthlyCollectionTrend({ session, monthsBack = 6 } = {}
     const snap = await getDocs(query(
       collection(db, COL.transactions),
       where("session", "==", session),
-      where("voided", "==", false),
-      where("createdAt", ">=", Timestamp.fromDate(start))
+      where("voided", "==", false)
     ));
 
     const buckets = {};
@@ -130,10 +120,11 @@ export async function getMonthlyCollectionTrend({ session, monthsBack = 6 } = {}
 
     snap.forEach((d) => {
       const r = d.data();
+      if (r.componentType === "refund") return;
       let paidAt = r.paymentDate?.toDate?.() || new Date(r.paymentDate || r.createdAt?.toDate?.() || 0);
       if (!paidAt || isNaN(paidAt.getTime())) return;
       const key = `${paidAt.toLocaleString("default", { month: "short" })} ${paidAt.getFullYear()}`;
-      if (key in buckets) buckets[key] += Number(r.netAmount || 0);
+      if (key in buckets) buckets[key] += Number(r.netAmount || r.amountReceived || 0);
     });
 
     return Object.entries(buckets).map(([month, amount]) => ({ month, amount }));
@@ -143,12 +134,30 @@ export async function getMonthlyCollectionTrend({ session, monthsBack = 6 } = {}
 export async function getClassWiseCollectionReport({ session, month } = {}) {
   try {
     const targetMonth = month || new Date().toISOString().slice(0, 7);
+    // Due from bills for that month
     const bSnap = await getDocs(query(
       collection(db, COL.monthlyBills),
       where("month", "==", targetMonth),
       where("session", "==", session)
     ));
     const bills = bSnap.docs.map((d) => d.data());
+
+    // Paid from transactions whose billing month is targetMonth (or paymentDate in targetMonth)
+    const tSnap = await getDocs(query(
+      collection(db, COL.transactions),
+      where("session", "==", session),
+      where("voided", "==", false),
+      where("month", "==", targetMonth)
+    ));
+    const paidByClass = {};
+    tSnap.forEach((d) => {
+      const t = d.data();
+      if (t.componentType === "refund") return;
+      if (t.componentType && t.componentType !== "monthly") return;
+      const cls = t.className || "";
+      if (!paidByClass[cls]) paidByClass[cls] = 0;
+      paidByClass[cls] += Number(t.amountReceived || t.netAmount || 0);
+    });
 
     const byClass = {};
     bills.forEach((b) => {
@@ -157,6 +166,10 @@ export async function getClassWiseCollectionReport({ session, month } = {}) {
       byClass[key].totalFee += (b.totalDue || 0);
       byClass[key].totalPaid += (b.totalPaid || 0);
       byClass[key].totalDue += (b.carriedForward || 0);
+    });
+    // Override Paid with transaction-based amounts where available
+    Object.values(byClass).forEach((row) => {
+      if (paidByClass[row.className] !== undefined) row.totalPaid = paidByClass[row.className];
     });
     return Object.values(byClass).sort((a, b) => String(a.className).localeCompare(String(b.className), undefined, { numeric: true }));
   } catch (err) { return []; }
