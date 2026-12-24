@@ -553,15 +553,61 @@ export async function getDashboardStats(session, month) {
     });
   } catch (err) { console.warn("Today's txns failed:", err.message); }
 
-  // 4. Outstanding due — FIXED: uses getDueList fallback (works even if composite index is missing)
+  // 4. Outstanding due — transaction-based calculation (avoids stale carriedForward)
   let totalOutstandingDue = 0;
   let studentsWithDue = 0;
   try {
-    const dueBills = await getDueList({ session, month: targetMonth, pageSize: 1000 });
-    studentsWithDue = dueBills.length;
-    totalOutstandingDue = dueBills.reduce((sumVal, b) => sumVal + Number(b.carriedForward || 0), 0);
+    // 4a. Sum all charges from bills for the session up to targetMonth (excluding previousDue)
+    const billsSnap = await getDocs(query(
+      collection(db, COL.monthlyBills),
+      where("session", "==", session),
+      where("month", "<=", targetMonth)
+    ));
+
+    // 4b. Sum all payments/discounts/refunds from transactions up to targetMonth
+    const txnSnap = await getDocs(query(
+      collection(db, COL.transactions),
+      where("session", "==", session),
+      where("voided", "==", false)
+    ));
+
+    const paidByStudent = {};
+    txnSnap.forEach((d) => {
+      const t = d.data();
+      if (t.month && t.month > targetMonth) return;
+      const sid = t.studentId;
+      if (!paidByStudent[sid]) paidByStudent[sid] = 0;
+      if (!t.componentType || t.componentType === "monthly") {
+        paidByStudent[sid] += Number(t.amountReceived || t.netAmount || 0) + Number(t.discount || 0);
+      } else if (t.componentType === "refund") {
+        paidByStudent[sid] -= Math.abs(Number(t.amountReceived || t.netAmount || 0));
+      }
+    });
+
+    const chargesByStudent = {};
+    billsSnap.forEach((d) => {
+      const b = d.data();
+      const sid = b.studentId;
+      const charges =
+        (b.tuitionBilled || 0) +
+        (b.transportBilled || 0) +
+        (b.devFeeBilled || 0) +
+        (b.booksBilled || 0) +
+        (b.previousYearBilled || 0) +
+        (b.kitFeeBilled || 0);
+      if (!chargesByStudent[sid]) chargesByStudent[sid] = 0;
+      chargesByStudent[sid] += charges;
+    });
+
+    Object.keys(chargesByStudent).forEach((sid) => {
+      const due = Math.max(chargesByStudent[sid] - (paidByStudent[sid] || 0), 0);
+      if (due > 0) {
+        studentsWithDue += 1;
+        totalOutstandingDue += due;
+      }
+    });
   } catch (err) {
-    console.warn("Outstanding due failed:", err.message);
+    console.warn("Outstanding due calculation failed:", err.message);
   }
 
   const monthlyMap = summary.monthly || {};
