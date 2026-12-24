@@ -169,7 +169,7 @@ export default function DueManagement({ session }) {
                     <td className="wrap-text" style={{ fontWeight: 600 }}>
                       {b.studentName || "—"}
                     </td>
-                    <td>{b.studentId || "—"}</td>
+                    <td>{b.admissionNumber || b.studentId || "—"}</td>
                     <td>{b.className || "—"}</td>
                     <td>₹{b.previousDue || 0}</td>
                     <td>₹{b.tuitionBilled || 0}</td>
