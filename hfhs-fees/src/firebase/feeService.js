@@ -232,16 +232,10 @@ export function billToParticulars(bill, balanceBefore) {
   return lines;
 }
 
-/**
- * Recalculate every bill's totalPaid / carriedForward from feeTransactions,
- * and cascade previousDue across months for each student.
- * Run via window.__repairBills(session).
- */
 export async function recalculateBillBalances(session) {
   const billsSnap = await getDocs(query(collection(db, COL.monthlyBills), where("session", "==", session)));
   const txnSnap = await getDocs(query(collection(db, COL.transactions), where("session", "==", session)));
 
-  // Sum payments by student + billing month
   const payByMonth = {};
   txnSnap.forEach((d) => {
     const t = d.data();
@@ -255,7 +249,6 @@ export async function recalculateBillBalances(session) {
     }
   });
 
-  // Group bills by student, sorted by month
   const billsByStudent = {};
   billsSnap.forEach((d) => {
     const b = { ref: d.ref, id: d.id, ...d.data() };
@@ -268,12 +261,17 @@ export async function recalculateBillBalances(session) {
 
   for (const sid of Object.keys(billsByStudent)) {
     const list = billsByStudent[sid].sort((a, b) => String(a.month).localeCompare(String(b.month)));
-    let runningPrev = 0;
+    let runningPrev = null;
 
     for (const b of list) {
       const charges =
         (b.tuitionBilled || 0) + (b.transportBilled || 0) + (b.devFeeBilled || 0) +
         (b.booksBilled || 0) + (b.previousYearBilled || 0) + (b.kitFeeBilled || 0);
+
+      // Preserve the opening previousDue for the earliest bill
+      if (runningPrev === null) {
+        runningPrev = Number(b.previousDue || 0);
+      }
 
       const newPreviousDue = runningPrev;
       const newTotalDue = newPreviousDue + charges;
@@ -315,11 +313,7 @@ export async function recalculateBillBalances(session) {
 
 if (typeof window !== "undefined") window.__repairBills = recalculateBillBalances;
 
-/**
- * Cascade a single bill's carry-forward change to later months for the same student.
- */
 async function cascadeCarryForward(session, studentId, fromMonth) {
-  // Read all bills for this student in the session
   const billsSnap = await getDocs(query(
     collection(db, COL.monthlyBills),
     where("session", "==", session),
@@ -334,7 +328,6 @@ async function cascadeCarryForward(session, studentId, fromMonth) {
 
   for (const b of bills) {
     if (runningPrev === null) {
-      // use existing previousDue for the earliest bill
       runningPrev = b.carriedForward || 0;
       if (b.month < fromMonth) continue;
     }
@@ -439,7 +432,6 @@ export async function collectPayment({ studentId, amountReceived, paymentDate, p
     });
   } catch (err) { console.warn("bumpSessionStats failed:", err.message); }
 
-  // Cascade the new carriedForward to later months for this student
   try {
     await cascadeCarryForward(session, studentId, month);
   } catch (err) { console.warn("cascadeCarryForward failed:", err.message); }
@@ -628,25 +620,16 @@ export async function getStudentsWithDue({ session, month, className } = {}) {
   if (!className) return bills; return bills.filter((b) => b.className === className);
 }
 
-/**
- * getDashboardStats — fully ledger-based, never depends on stale dashboardStats doc or carriedForward.
- * - Total Collection / Total Discount: from all non-voided feeTransactions in session
- * - This Month's Coll.: transactions whose paymentDate falls in targetMonth
- * - Payments Today / Entered Today: transactions created today
- * - Students with Due / Total Outstanding: computed per student from charges (all monthlyBills up to targetMonth, excluding previousDue) minus payments (all non-voided txns in session whose billing month <= targetMonth)
- */
 export async function getDashboardStats(session, month) {
   const targetMonth = month || monthKey();
   const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
 
-  // 1. Student count
   let studentCount = 0;
   try {
     const c = await getCountFromServer(query(collection(db, COL.students), where("session", "==", session)));
     studentCount = c.data().count;
   } catch (err) { console.warn("Student count failed:", err.message); }
 
-  // 2. All non-voided transactions in session
   let totalCollection = 0, totalDiscount = 0;
   let todayCollection = 0, todayCash = 0, todayBank = 0, todayEntered = 0;
   let monthCollection = 0;
@@ -666,7 +649,6 @@ export async function getDashboardStats(session, month) {
       const method = t.paymentMethod || "Other";
       const isRefund = t.componentType === "refund";
 
-      // Session totals
       if (isRefund) {
         totalCollection -= Math.abs(amt);
       } else if (!t.componentType || t.componentType === "monthly") {
@@ -674,13 +656,11 @@ export async function getDashboardStats(session, month) {
         totalDiscount += disc;
       }
 
-      // Payment date month collection
       const payMonth = monthOfDate(t.paymentDate) || t.month;
       if (!isRefund && payMonth === targetMonth) {
         monthCollection += amt;
       }
 
-      // Today / created today
       const created = t.createdAt?.toDate?.() || new Date(t.createdAt || 0);
       const paidAt = t.paymentDate?.toDate?.() || new Date(t.paymentDate || 0);
       if (created >= startOfDay) {
@@ -692,7 +672,6 @@ export async function getDashboardStats(session, month) {
       }
       paymentMethodBreakdown[method] = (paymentMethodBreakdown[method] || 0) + amt;
 
-      // Per-student paid (monthly + discount, minus refunds) only for billing months <= targetMonth
       const billingMonth = t.month || payMonth;
       if (!billingMonth || billingMonth <= targetMonth) {
         if (!paidByStudent[t.studentId]) paidByStudent[t.studentId] = 0;
@@ -704,7 +683,6 @@ export async function getDashboardStats(session, month) {
     });
   } catch (err) { console.warn("Transaction aggregation failed:", err.message); }
 
-  // 3. Outstanding: charges (all bills up to targetMonth, excluding previousDue) minus paid
   let studentsWithDue = 0;
   let totalOutstandingDue = 0;
   try {
@@ -1005,6 +983,7 @@ export async function deleteTransaction(transactionId, reason = "") {
           await updateDoc(billRef, { [field]: newFieldValue, totalDue: newDue, carriedForward: newCarry, status: newCarry <= 0 ? "PAID" : "PARTIAL" });
         }
       }
+      try { await cascadeCarryForward(txn.session, txn.studentId, txn.month); } catch (err) {}
     }
   }
 
@@ -1078,12 +1057,33 @@ export async function fixBrokenBills(session) {
     alert(`Repair failed: ${err.message}`);
   }
 }
+
+async function migrateDashboardStats(session) {
+  const txnSnap = await getDocs(query(collection(db, COL.transactions), where("session", "==", session), where("voided", "==", false)));
+  let totalCollection = 0, totalDiscount = 0, totalRefunds = 0;
+  const monthly = {};
+  txnSnap.forEach((d) => {
+    const t = d.data();
+    const amt = Number(t.netAmount || 0);
+    const disc = Number(t.discount || 0);
+    if (t.componentType === "refund") totalRefunds += Math.abs(Number(t.amountReceived || 0));
+    else totalCollection += amt;
+    totalDiscount += disc;
+    if (t.month) monthly[t.month] = (monthly[t.month] || 0) + amt;
+  });
+  await setDoc(doc(db, COL.dashboardStats, `session_${session}`), {
+    session, totalCollection, totalDiscount, totalRefunds, monthly, lastUpdated: serverTimestamp()
+  }, { merge: true });
+  console.log("Migration done for", session, { totalCollection, totalDiscount, monthly });
+  return { totalCollection, totalDiscount, monthly };
+}
+if (typeof window !== "undefined") window.__migrateStats = migrateDashboardStats;
+
 // ============================================================================
 // CONSOLE HELPERS — inspect & clean monthlyBills
 // ============================================================================
 
 if (typeof window !== "undefined") {
-  // 1. List all distinct months in monthlyBills for a session
   window.__listBillMonths = async (session) => {
     const snap = await getDocs(query(collection(db, COL.monthlyBills), where("session", "==", session)));
     const months = new Set();
@@ -1098,7 +1098,6 @@ if (typeof window !== "undefined") {
     return { months: [...months].sort(), counts };
   };
 
-  // 2. Inspect one student's bills for a session (e.g. Rishika's ID)
   window.__inspectStudentBills = async (session, studentId) => {
     const snap = await getDocs(query(
       collection(db, COL.monthlyBills),
@@ -1128,7 +1127,6 @@ if (typeof window !== "undefined") {
     return rows;
   };
 
-  // 3. Delete all bills for a specific month + session (e.g. "2027-01")
   window.__deleteBillsForMonth = async (session, month) => {
     const snap = await getDocs(query(
       collection(db, COL.monthlyBills),
